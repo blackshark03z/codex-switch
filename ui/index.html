@@ -1,0 +1,1339 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Codex Switcher — Quản lý Pool & Hạn Mức 5h / Tuần</title>
+  <style>
+    :root {
+      --bg-canvas: #080b11;
+      --bg-surface: #0f1520;
+      --bg-card: rgba(18, 25, 39, 0.88);
+      --bg-card-active: rgba(14, 34, 54, 0.94);
+      --bg-track: rgba(148, 163, 184, 0.14);
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.14);
+      --cyan: #38bdf8;
+      --emerald: #10b981;
+      --amber: #f59e0b;
+      --rose: #f43f5e;
+      --violet: #a855f7;
+      --text: #f8fafc;
+      --text-2: #cbd5e1;
+      --muted: #8b9bb4;
+      --radius: 14px;
+      --shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      min-height: 100%;
+      background:
+        radial-gradient(900px 420px at 14% -8%, rgba(56, 189, 248, 0.14), transparent 60%),
+        radial-gradient(760px 360px at 88% -6%, rgba(16, 185, 129, 0.12), transparent 60%),
+        var(--bg-canvas);
+      color: var(--text);
+      font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+      font-size: 13.5px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+      font-variant-numeric: tabular-nums;
+      overflow-x: hidden;
+    }
+
+    ::-webkit-scrollbar { width: 8px; height: 8px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.24); border-radius: 99px; }
+    ::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.4); }
+
+    .app {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 20px 22px 32px;
+    }
+
+    /* Top Bar */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 14px 18px;
+      background: rgba(15, 21, 32, 0.85);
+      backdrop-filter: blur(16px);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      margin-bottom: 16px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .brand-icon {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #0284c7, #10b981);
+      display: grid;
+      place-items: center;
+      box-shadow: 0 6px 18px rgba(16, 185, 129, 0.28);
+      flex-shrink: 0;
+    }
+
+    .brand-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .rust-tag {
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 99px;
+      background: rgba(249, 115, 22, 0.16);
+      color: #fdba74;
+      border: 1px solid rgba(249, 115, 22, 0.3);
+      letter-spacing: 0.03em;
+    }
+
+    .app-status {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--muted);
+    }
+    .dot.on {
+      background: var(--emerald);
+      box-shadow: 0 0 10px rgba(16, 185, 129, 0.8);
+    }
+
+    .cta-group {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      flex-wrap: wrap;
+    }
+
+    button {
+      font-family: inherit;
+      cursor: pointer;
+      border: 1px solid transparent;
+      border-radius: 10px;
+      font-size: 12.5px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 8px 13px;
+      transition: transform 0.12s ease, filter 0.15s ease, background 0.15s ease, border-color 0.15s ease;
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.06);
+    }
+
+    button:hover:not(:disabled) { filter: brightness(1.1); transform: translateY(-1px); }
+    button:active:not(:disabled) { transform: translateY(0); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .btn-danger-cta {
+      background: linear-gradient(135deg, #e11d48, #be123c);
+      box-shadow: 0 6px 18px rgba(225, 29, 72, 0.28);
+    }
+    .btn-primary-cta {
+      background: linear-gradient(135deg, #0284c7, #2563eb);
+      box-shadow: 0 6px 18px rgba(37, 99, 235, 0.28);
+    }
+    .btn-emerald-cta {
+      background: linear-gradient(135deg, #059669, #10b981);
+      box-shadow: 0 6px 18px rgba(16, 185, 129, 0.24);
+    }
+    .btn-ghost {
+      background: rgba(255, 255, 255, 0.045);
+      border-color: var(--border);
+      color: var(--text-2);
+    }
+    .btn-ghost:hover:not(:disabled) {
+      border-color: var(--border-strong);
+      background: rgba(255, 255, 255, 0.08);
+    }
+    .btn-sm { padding: 6px 10px; font-size: 12px; border-radius: 8px; }
+    .btn-danger-soft {
+      background: rgba(244, 63, 94, 0.12);
+      border-color: rgba(244, 63, 94, 0.24);
+      color: #fda4af;
+    }
+
+    /* Overview Strip */
+    .overview-grid {
+      display: grid;
+      grid-template-columns: 1.25fr 1.15fr 1fr;
+      gap: 14px;
+      margin-bottom: 16px;
+    }
+
+    @media (max-width: 900px) {
+      .overview-grid { grid-template-columns: 1fr; }
+    }
+
+    .summary-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 15px 16px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .summary-label {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .summary-title {
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .summary-sub {
+      font-size: 12px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .mini-metrics {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .metric-chip {
+      flex: 1;
+      min-width: 110px;
+      background: rgba(255, 255, 255, 0.035);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 7px 10px;
+    }
+    .metric-chip .k { font-size: 11px; color: var(--muted); }
+    .metric-chip .v { font-size: 14px; font-weight: 700; margin-top: 1px; }
+
+    /* Toolbar */
+    .toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 12px;
+      flex-wrap: wrap;
+    }
+
+    .tabs {
+      display: inline-flex;
+      background: rgba(15, 21, 32, 0.9);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 3px;
+      gap: 3px;
+    }
+
+    .tab {
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      padding: 6px 12px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .tab.active {
+      background: rgba(56, 189, 248, 0.16);
+      color: var(--cyan);
+    }
+
+    .refresh-banner {
+      display: none;
+      align-items: center;
+      gap: 10px;
+      padding: 9px 14px;
+      margin-bottom: 12px;
+      border-radius: 10px;
+      background: rgba(56, 189, 248, 0.1);
+      border: 1px solid rgba(56, 189, 248, 0.25);
+      color: #bae6fd;
+      font-size: 12.5px;
+    }
+    .refresh-banner.show { display: flex; }
+
+    .spinner {
+      width: 14px;
+      height: 14px;
+      border: 2px solid rgba(255, 255, 255, 0.2);
+      border-top-color: currentColor;
+      border-radius: 50%;
+      animation: spin 0.7s linear infinite;
+      flex-shrink: 0;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    /* Account Grid */
+    .cards-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(490px, 1fr));
+      gap: 14px;
+    }
+
+    @media (max-width: 600px) {
+      .cards-grid { grid-template-columns: 1fr; }
+    }
+
+    .acc-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      transition: border-color 0.2s ease, transform 0.15s ease;
+    }
+    .acc-card:hover { border-color: var(--border-strong); }
+    .acc-card.is-active {
+      background: var(--bg-card-active);
+      border-color: rgba(56, 189, 248, 0.55);
+      box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.2), 0 12px 30px rgba(2, 132, 199, 0.14);
+    }
+    .acc-card.is-best {
+      border-color: rgba(16, 185, 129, 0.52);
+      box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.18), 0 12px 30px rgba(16, 185, 129, 0.1);
+    }
+
+    .card-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .acc-identity {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .acc-name-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      flex-wrap: wrap;
+    }
+
+    .acc-label {
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    .acc-email {
+      font-size: 12px;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .pills {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+
+    .pill {
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 3px 8px;
+      border-radius: 99px;
+      letter-spacing: 0.02em;
+      white-space: nowrap;
+    }
+    .pill-plan { background: rgba(59, 130, 246, 0.16); color: #93c5fd; border: 1px solid rgba(59, 130, 246, 0.28); }
+    .pill-active { background: rgba(56, 189, 248, 0.18); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.4); }
+    .pill-best { background: rgba(16, 185, 129, 0.18); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.36); }
+    .pill-READY { background: rgba(16, 185, 129, 0.14); color: #6ee7b7; }
+    .pill-WARN { background: rgba(245, 158, 11, 0.16); color: #fcd34d; }
+    .pill-LIMIT_5H, .pill-LIMIT_7D { background: rgba(244, 63, 94, 0.16); color: #fda4af; }
+    .pill-MANUAL_COOLDOWN { background: rgba(168, 85, 247, 0.18); color: #d8b4fe; }
+    .pill-UNKNOWN { background: rgba(148, 163, 184, 0.15); color: #cbd5e1; }
+
+    /* Dual Quota Bars */
+    .quota-block {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      background: rgba(8, 11, 17, 0.45);
+      border: 1px solid rgba(255, 255, 255, 0.05);
+      border-radius: 11px;
+      padding: 11px 12px;
+    }
+
+    .quota-item {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .quota-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+    }
+
+    .quota-name { font-weight: 600; color: var(--text-2); }
+    .quota-stats { display: flex; align-items: center; gap: 10px; }
+    .quota-rem { font-weight: 700; color: var(--text); }
+    .quota-used { color: var(--muted); font-size: 11.5px; }
+    .quota-cd { color: var(--muted); font-size: 11.5px; }
+
+    .track {
+      height: 8px;
+      width: 100%;
+      background: var(--bg-track);
+      border-radius: 99px;
+      overflow: hidden;
+    }
+
+    .fill {
+      height: 100%;
+      border-radius: 99px;
+      transition: width 0.35s ease, background 0.25s ease;
+    }
+    .fill-ok { background: linear-gradient(90deg, #059669, #34d399); }
+    .fill-warn { background: linear-gradient(90deg, #d97706, #fbbf24); }
+    .fill-crit { background: linear-gradient(90deg, #e11d48, #fb7185); }
+    .fill-unk { background: #475569; }
+
+    .card-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .card-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .sync-note {
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .empty-state {
+      grid-column: 1 / -1;
+      text-align: center;
+      padding: 46px 24px;
+      background: var(--bg-card);
+      border: 1px dashed var(--border-strong);
+      border-radius: var(--radius);
+      color: var(--muted);
+    }
+
+    /* Modals */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(4, 7, 12, 0.72);
+      backdrop-filter: blur(8px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      z-index: 50;
+    }
+    .modal-backdrop.show { display: flex; }
+
+    .modal {
+      width: 100%;
+      max-width: 430px;
+      background: #131b2b;
+      border: 1px solid var(--border-strong);
+      border-radius: 16px;
+      padding: 20px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+    }
+
+    .modal h3 { font-size: 16px; font-weight: 700; margin-bottom: 6px; }
+    .modal p { font-size: 13px; color: var(--text-2); margin-bottom: 14px; }
+
+    .modal input {
+      width: 100%;
+      background: rgba(8, 11, 17, 0.8);
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      padding: 10px 12px;
+      color: var(--text);
+      font-family: inherit;
+      font-size: 13.5px;
+      outline: none;
+      margin-bottom: 16px;
+    }
+    .modal input:focus { border-color: var(--cyan); }
+
+    .modal-lg { max-width: 560px; }
+    .field-label {
+      display: block;
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--muted);
+      margin-bottom: 6px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .copy-row {
+      display: flex;
+      gap: 8px;
+      align-items: stretch;
+      margin-bottom: 14px;
+    }
+    .copy-row input {
+      margin-bottom: 0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      color: var(--cyan);
+      flex: 1;
+    }
+    .login-status-pill {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: rgba(56, 189, 248, 0.1);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      color: #bae6fd;
+      font-size: 12.5px;
+      margin-bottom: 14px;
+    }
+    .login-status-pill.err {
+      background: rgba(244, 63, 94, 0.12);
+      border-color: rgba(244, 63, 94, 0.3);
+      color: #fecdd3;
+    }
+    .details-box {
+      background: rgba(8, 11, 17, 0.55);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 9px 12px;
+      margin-bottom: 16px;
+      font-size: 12px;
+      color: var(--text-2);
+    }
+    .details-box summary {
+      cursor: pointer;
+      color: var(--muted);
+      font-weight: 600;
+      user-select: none;
+    }
+    .details-box[open] summary { margin-bottom: 8px; color: var(--text-2); }
+
+    .modal-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+
+    /* Toasts */
+    .toast-stack {
+      position: fixed;
+      right: 18px;
+      bottom: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      z-index: 60;
+      max-width: 360px;
+    }
+
+    .toast {
+      background: #151e30;
+      border: 1px solid var(--border-strong);
+      border-left: 4px solid var(--cyan);
+      color: var(--text);
+      padding: 11px 14px;
+      border-radius: 11px;
+      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.5);
+      font-size: 12.5px;
+      animation: slideIn 0.2s ease;
+    }
+    .toast.err { border-left-color: var(--rose); }
+    .toast.ok { border-left-color: var(--emerald); }
+    @keyframes slideIn {
+      from { opacity: 0; transform: translateY(8px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M16 3h5v5"/><path d="M8 21H3v-5"/><path d="M21 3l-7 7"/><path d="M3 21l7-7"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">
+            Codex Switcher
+            <span class="rust-tag">RUST NATIVE</span>
+          </div>
+          <div class="app-status">
+            <span id="appDot" class="dot"></span>
+            <span id="appStatusText">Codex Desktop: Đang kiểm tra...</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="cta-group">
+        <button id="btnHit5h" class="btn-danger-cta" onclick="rotateBest(true)">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+          Chạm 5h · Đổi Ngay
+        </button>
+        <button id="btnRotate" class="btn-primary-cta" onclick="rotateBest(false)">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+          Đổi Acc Tốt Nhất
+        </button>
+        <button id="btnAdd" class="btn-emerald-cta" onclick="openAddModal()">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          Thêm Tài Khoản
+        </button>
+      </div>
+    </header>
+
+    <section class="overview-grid">
+      <div class="summary-card">
+        <div class="summary-label">
+          <span>Tài khoản đang hoạt động</span>
+          <span id="activePlanPill" class="pill pill-plan">—</span>
+        </div>
+        <div>
+          <div id="activeName" class="summary-title">Chưa có tài khoản</div>
+          <div id="activeEmail" class="summary-sub">—</div>
+        </div>
+        <div class="mini-metrics">
+          <div class="metric-chip">
+            <div class="k">Hạn mức 5h</div>
+            <div id="active5hVal" class="v">—</div>
+          </div>
+          <div class="metric-chip">
+            <div class="k">Hạn mức Tuần</div>
+            <div id="active7dVal" class="v">—</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="summary-card">
+        <div class="summary-label">
+          <span>Đề xuất tiếp theo</span>
+          <span id="nextBadge" class="pill pill-best" style="display:none">TỐI ƯU #1</span>
+        </div>
+        <div>
+          <div id="nextName" class="summary-title">Chưa có tài khoản dự phòng</div>
+          <div id="nextSub" class="summary-sub">Thêm tài khoản để xoay vòng khi chạm limit</div>
+        </div>
+        <div>
+          <button id="btnQuickNext" class="btn-ghost btn-sm" style="width:100%; justify-content:center" disabled onclick="switchToNext()">
+            ⇄ Chuyển ngay sang acc đề xuất
+          </button>
+        </div>
+      </div>
+
+      <div class="summary-card">
+        <div class="summary-label">
+          <span>Tổng quan Pool</span>
+          <span id="poolCountText" style="color:var(--text-2)">0 tài khoản</span>
+        </div>
+        <div class="mini-metrics">
+          <div class="metric-chip">
+            <div class="k">Sẵn sàng</div>
+            <div id="readyCountVal" class="v" style="color:var(--emerald)">0</div>
+          </div>
+          <div class="metric-chip">
+            <div class="k">Đang hồi / Giới hạn</div>
+            <div id="cooldownCountVal" class="v" style="color:var(--amber)">0</div>
+          </div>
+        </div>
+        <div style="display:flex; gap:8px;">
+          <button id="btnRefreshAll" class="btn-ghost btn-sm" style="flex:1; justify-content:center" onclick="refreshAll()">
+            ↻ Làm mới tất cả
+          </button>
+          <button id="btnShortcuts" class="btn-ghost btn-sm" onclick="createShortcuts()" title="Tạo 2 shortcut trên Desktop">
+            📌 Shortcut
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <div id="refreshBanner" class="refresh-banner">
+      <div class="spinner"></div>
+      <span id="refreshBannerText">Đang kiểm tra hạn mức từng tài khoản...</span>
+    </div>
+
+    <div class="toolbar">
+      <div class="tabs">
+        <button id="tabAll" class="tab active" data-filter="all" onclick="setFilter('all', this)">Tất cả (0)</button>
+        <button id="tabReady" class="tab" data-filter="ready" onclick="setFilter('ready', this)">Sẵn sàng (0)</button>
+        <button id="tabCooldown" class="tab" data-filter="cooldown" onclick="setFilter('cooldown', this)">Đang hồi / Limit (0)</button>
+      </div>
+      <span id="vaultHint" class="sync-note">Tự đồng bộ token 2 chiều · An toàn qua app chính chủ</span>
+    </div>
+
+    <main id="cardsGrid" class="cards-grid"></main>
+  </div>
+
+  <!-- Modal -->
+  <div id="modalBackdrop" class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+    <div class="modal">
+      <h3 id="modalTitle"></h3>
+      <p id="modalDesc"></p>
+      <input id="modalInput" type="text" autocomplete="off" />
+      <div class="modal-actions">
+        <button class="btn-ghost" onclick="closeModal()">Hủy</button>
+        <button id="modalConfirmBtn" class="btn-primary-cta">Xác nhận</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- GPM Login Link Modal -->
+  <div id="loginModalBackdrop" class="modal-backdrop" onclick="if(event.target===this) closeLoginModal()">
+    <div class="modal modal-lg">
+      <h3>Đăng nhập thêm tài khoản (Copy Link cho GPM)</h3>
+      <p>Copy đường link dưới đây rồi dán vào profile trình duyệt <strong>GPMLogin</strong> (hoặc bất kỳ trình duyệt nào). Tool sẽ tự nhận token ngay sau khi bạn bấm xác nhận đăng nhập.</p>
+
+      <label class="field-label" for="loginUrlInput">Link đăng nhập OpenAI OAuth</label>
+      <div class="copy-row">
+        <input id="loginUrlInput" type="text" readonly value="Đang tạo link..." onclick="this.select()" />
+        <button id="btnCopyLoginUrl" class="btn-emerald-cta" onclick="copyLoginUrl()">📋 Copy Link</button>
+      </div>
+
+      <label class="field-label" for="loginLabelInput">Nhãn gợi nhớ (tùy chọn)</label>
+      <input id="loginLabelInput" type="text" autocomplete="off" placeholder="Ví dụ: GPM-02, Acc-Team-2..." />
+
+      <div id="loginStatusBanner" class="login-status-pill">
+        <div class="spinner" id="loginSpinner"></div>
+        <span id="loginStatusText">Đang khởi tạo link đăng nhập...</span>
+      </div>
+
+      <details class="details-box">
+        <summary>Mở rộng: Nếu GPM gắn proxy chặn localhost 127.0.0.1:1455</summary>
+        <p style="margin-bottom:8px; font-size:12px; color:var(--muted);">
+          Sau khi đăng nhập xong trên GPM, nếu trình duyệt báo không kết nối được <code>127.0.0.1:1455</code>, hãy copy toàn bộ URL trên thanh địa chỉ của tab GPM đó và dán vào ô dưới:
+        </p>
+        <div class="copy-row" style="margin-bottom:0">
+          <input id="callbackPasteInput" type="text" autocomplete="off" placeholder="http://127.0.0.1:1455/auth/callback?code=..." />
+          <button class="btn-primary-cta btn-sm" onclick="submitManualCallback()">Xác nhận</button>
+        </div>
+      </details>
+
+      <div class="modal-actions" style="justify-content:space-between; flex-wrap:wrap;">
+        <div style="display:flex; gap:8px;">
+          <button class="btn-ghost btn-sm" onclick="startLoginLink()">🔄 Tạo link mới</button>
+          <button id="btnOpenDefaultBrowser" class="btn-ghost btn-sm" onclick="openLoginInDefaultBrowser()">🌐 Mở trình duyệt mặc định</button>
+        </div>
+        <button class="btn-ghost" onclick="closeLoginModal()">Đóng / Hủy</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toastStack" class="toast-stack"></div>
+
+  <script>
+    const TOKEN = (() => {
+      const h = (location.hash || "").replace(/^#/, "");
+      if (h) {
+        sessionStorage.setItem("codex_switcher_token", h);
+        history.replaceState(null, "", "/");
+        return h;
+      }
+      return sessionStorage.getItem("codex_switcher_token") || "";
+    })();
+
+    let currentState = null;
+    let currentFilter = "all";
+    let modalConfirmHandler = null;
+    let busyAction = false;
+
+    function esc(s) {
+      return String(s ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function toast(msg, kind = "info") {
+      const stack = document.getElementById("toastStack");
+      const el = document.createElement("div");
+      el.className = `toast ${kind}`;
+      el.textContent = msg;
+      stack.appendChild(el);
+      setTimeout(() => el.remove(), 4200);
+    }
+
+    async function api(path, method = "GET", body = null) {
+      const opts = {
+        method,
+        headers: { "X-Auth-Token": TOKEN }
+      };
+      if (body !== null) {
+        opts.headers["Content-Type"] = "application/json";
+        opts.body = JSON.stringify(body);
+      }
+      const res = await fetch(path, opts);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    }
+
+    function formatLiveCountdown(ts, fallbackText) {
+      if (!ts || ts <= 0) return fallbackText || "Chưa rõ";
+      const diff = Math.floor(ts - Date.now() / 1000);
+      if (diff <= 0) return "Đã hồi mới";
+      const d = Math.floor(diff / 86400);
+      const h = Math.floor((diff % 86400) / 3600);
+      const m = Math.floor((diff % 3600) / 60);
+      const s = diff % 60;
+      const dt = new Date(ts * 1000);
+      const hhmm = dt.toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" });
+      if (d > 0) {
+        const ddmm = dt.toLocaleDateString("vi-VN", { day: "2-digit", month: "2-digit" });
+        return `Còn ${d}n ${h}g · ${ddmm} ${hhmm}`;
+      }
+      const pad = n => String(n).padStart(2, "0");
+      return `Còn ${pad(h)}:${pad(m)}:${pad(s)} · hồi ${hhmm}`;
+    }
+
+    function computeLiveAccountView(acc) {
+      const nowSec = Math.floor(Date.now() / 1000);
+      let eff5h = acc.effective_5h;
+      let eff7d = acc.effective_7d;
+      if (acc.primary_resets_at && nowSec >= acc.primary_resets_at && !acc.manual_cooldown_active) {
+        eff5h = 0;
+      }
+      if (acc.secondary_resets_at && nowSec >= acc.secondary_resets_at) {
+        eff7d = 0;
+      }
+      return { eff5h, eff7d };
+    }
+
+    function barClass(used) {
+      if (used === null || used === undefined) return "fill-unk";
+      if (used >= 90) return "fill-crit";
+      if (used >= 60) return "fill-warn";
+      return "fill-ok";
+    }
+
+    function renderQuotaRow(title, used, resetsAt, fallbackCd) {
+      const hasVal = used !== null && used !== undefined;
+      const clamped = hasVal ? Math.max(0, Math.min(100, used)) : 0;
+      const rem = hasVal ? Math.max(0, 100 - clamped) : 0;
+      const remTxt = hasVal ? `Còn ${Math.round(rem)}%` : "Chưa đo";
+      const usedTxt = hasVal ? `Đã dùng ${Math.round(clamped)}%` : "Bấm ↻ Đo quota";
+      const cdTxt = formatLiveCountdown(resetsAt, fallbackCd);
+      return `
+        <div class="quota-item">
+          <div class="quota-top">
+            <span class="quota-name">${title}</span>
+            <div class="quota-stats">
+              <span class="quota-rem">${remTxt}</span>
+              <span class="quota-used">(${usedTxt})</span>
+            </div>
+          </div>
+          <div class="track"><div class="fill ${barClass(used)}" style="width:${hasVal ? clamped : 0}%"></div></div>
+          <div class="quota-top">
+            <span class="quota-cd">${cdTxt}</span>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderState() {
+      if (!currentState) return;
+      const st = currentState;
+      const accounts = st.accounts || [];
+
+      const dot = document.getElementById("appDot");
+      const appTxt = document.getElementById("appStatusText");
+      dot.className = st.codex_desktop_running ? "dot on" : "dot";
+      appTxt.textContent = st.codex_desktop_running ? "Codex Desktop: Đang chạy" : "Codex Desktop: Đã tắt";
+
+      const active = accounts.find(a => a.active);
+      if (active) {
+        const live = computeLiveAccountView(active);
+        document.getElementById("activeName").textContent = active.label || active.email || active.slot_id;
+        document.getElementById("activeEmail").textContent = active.email || active.slot_id;
+        const plan = (active.plan_type || "chatgpt").toUpperCase() + (active.workspace_name ? ` · ${active.workspace_name}` : "");
+        document.getElementById("activePlanPill").textContent = plan;
+        document.getElementById("active5hVal").textContent = live.eff5h == null ? "Chưa đo" : `Còn ${Math.max(0, 100 - Math.round(live.eff5h))}%`;
+        document.getElementById("active7dVal").textContent = live.eff7d == null ? "Chưa đo" : `Còn ${Math.max(0, 100 - Math.round(live.eff7d))}%`;
+      } else {
+        document.getElementById("activeName").textContent = "Chưa có tài khoản đang dùng";
+        document.getElementById("activeEmail").textContent = "Bấm '+ Thêm Tài Khoản' để đăng nhập";
+        document.getElementById("activePlanPill").textContent = "—";
+        document.getElementById("active5hVal").textContent = "—";
+        document.getElementById("active7dVal").textContent = "—";
+      }
+
+      const nextAcc = accounts.find(a => a.slot_id === st.recommended_next_slot_id);
+      const nextBtn = document.getElementById("btnQuickNext");
+      const nextBadge = document.getElementById("nextBadge");
+      if (nextAcc) {
+        nextBadge.style.display = "inline-block";
+        document.getElementById("nextName").textContent = nextAcc.label || nextAcc.email;
+        document.getElementById("nextSub").textContent = `${nextAcc.email} · ${st.recommended_next_reason}`;
+        nextBtn.disabled = busyAction;
+      } else {
+        nextBadge.style.display = "none";
+        document.getElementById("nextName").textContent = accounts.length <= 1 ? "Chưa có acc dự phòng" : "Đang chờ hồi quota";
+        document.getElementById("nextSub").textContent = st.recommended_next_reason || "";
+        nextBtn.disabled = true;
+      }
+
+      const readyCount = accounts.filter(a => a.eligible).length;
+      const cooldownCount = accounts.length - readyCount;
+      document.getElementById("poolCountText").textContent = `${accounts.length} tài khoản`;
+      document.getElementById("readyCountVal").textContent = readyCount;
+      document.getElementById("cooldownCountVal").textContent = cooldownCount;
+      const tabAll = document.getElementById("tabAll");
+      const tabReady = document.getElementById("tabReady");
+      const tabCooldown = document.getElementById("tabCooldown");
+      if (tabAll) tabAll.textContent = `Tất cả (${accounts.length})`;
+      if (tabReady) tabReady.textContent = `Sẵn sàng (${readyCount})`;
+      if (tabCooldown) tabCooldown.textContent = `Đang hồi / Limit (${cooldownCount})`;
+
+      const banner = document.getElementById("refreshBanner");
+      const rp = st.refresh_progress || {};
+      if (rp.running) {
+        banner.classList.add("show");
+        document.getElementById("refreshBannerText").textContent =
+          `Đang đo quota (${rp.current}/${rp.total}): ${rp.current_name || "..."}`;
+      } else {
+        banner.classList.remove("show");
+      }
+
+      const filtered = accounts.filter(a => {
+        if (currentFilter === "ready") return a.eligible;
+        if (currentFilter === "cooldown") return !a.eligible;
+        return true;
+      });
+
+      const grid = document.getElementById("cardsGrid");
+      if (filtered.length === 0) {
+        grid.innerHTML = `<div class="empty-state">Không có tài khoản nào trong mục này. Bấm <strong>+ Thêm Tài Khoản</strong> để nạp pool.</div>`;
+        return;
+      }
+
+      grid.innerHTML = filtered.map(acc => {
+        const live = computeLiveAccountView(acc);
+        const cls = acc.active ? "is-active" : (acc.recommended ? "is-best" : "");
+        const planTxt = (acc.plan_type || "chatgpt").toUpperCase() + (acc.workspace_name ? `: ${acc.workspace_name}` : "");
+        const syncTxt = acc.last_quota_sync_at
+          ? `Đồng bộ lúc ${new Date(acc.last_quota_sync_at * 1000).toLocaleTimeString("vi-VN")}`
+          : "Chưa đo qua app-server";
+        const cdLabel = acc.manual_cooldown_active ? "✓ Bỏ khóa 5h" : "⏳ Báo hết 5h";
+        const cdHours = acc.manual_cooldown_active ? 0 : 5;
+
+        return `
+          <article class="acc-card ${cls}">
+            <div class="card-head">
+              <div class="acc-identity">
+                <div class="acc-name-row">
+                  <span class="acc-label">${esc(acc.label || acc.email || acc.slot_id)}</span>
+                  ${acc.active ? `<span class="pill pill-active">ĐANG DÙNG</span>` : ""}
+                  ${!acc.active && acc.recommended ? `<span class="pill pill-best">ĐỀ XUẤT #1</span>` : ""}
+                </div>
+                <div class="acc-email">${esc(acc.email || acc.slot_id)}</div>
+              </div>
+              <div class="pills">
+                <span class="pill pill-plan">${esc(planTxt)}</span>
+                <span class="pill pill-${esc(acc.status_code)}">${esc(acc.status_text)}</span>
+              </div>
+            </div>
+
+            <div class="quota-block">
+              ${renderQuotaRow("Hạn mức 5 Giờ", live.eff5h, acc.primary_resets_at, acc.countdown_5h)}
+              ${renderQuotaRow("Hạn mức Tuần", live.eff7d, acc.secondary_resets_at, acc.countdown_7d)}
+            </div>
+
+            <div class="card-foot">
+              <div class="card-actions">
+                ${!acc.active ? `<button class="btn-primary-cta btn-sm" onclick="switchAccount('${esc(acc.slot_id)}')">⇄ Chuyển ngay</button>` : ""}
+                <button class="btn-ghost btn-sm" onclick="probeAccount('${esc(acc.slot_id)}')">↻ Đo quota</button>
+                <button class="btn-ghost btn-sm" onclick="openRenameModal('${esc(acc.slot_id)}', '${esc(acc.label || "")}')">✎ Nhãn</button>
+                <button class="btn-ghost btn-sm" onclick="setCooldown('${esc(acc.slot_id)}', ${cdHours})">${cdLabel}</button>
+                <button class="btn-danger-soft btn-sm" onclick="openRemoveModal('${esc(acc.slot_id)}', '${esc(acc.email || acc.label || acc.slot_id)}')">Xóa</button>
+              </div>
+              <span class="sync-note">${esc(syncTxt)}</span>
+            </div>
+          </article>
+        `;
+      }).join("");
+    }
+
+    async function fetchState() {
+      try {
+        currentState = await api("/api/state");
+        renderState();
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    function setFilter(filter, btn) {
+      currentFilter = filter;
+      document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
+      btn.classList.add("active");
+      renderState();
+    }
+
+    function setBusy(flag) {
+      busyAction = flag;
+      ["btnHit5h", "btnRotate", "btnAdd", "btnRefreshAll", "btnQuickNext"].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.disabled = flag;
+      });
+    }
+
+    async function rotateBest(mark5h) {
+      if (busyAction) return;
+      setBusy(true);
+      try {
+        const res = await api("/api/rotate", "POST", { mark_5h_hit: mark5h });
+        toast(`Đã chuyển sang ${res.switched_to || res.label} (${res.reason})`, "ok");
+        await fetchState();
+      } catch (e) {
+        toast(e.message, "err");
+      } finally {
+        setBusy(false);
+        renderState();
+      }
+    }
+
+    async function switchToNext() {
+      if (!currentState || !currentState.recommended_next_slot_id) return;
+      await switchAccount(currentState.recommended_next_slot_id);
+    }
+
+    async function switchAccount(slotId) {
+      if (busyAction) return;
+      setBusy(true);
+      try {
+        const res = await api("/api/switch", "POST", { slot_id: slotId, mark_5h_hit: false });
+        toast(`Đã chuyển sang ${res.switched_to || res.label} và mở lại Codex Desktop.`, "ok");
+        await fetchState();
+      } catch (e) {
+        toast(e.message, "err");
+      } finally {
+        setBusy(false);
+        renderState();
+      }
+    }
+
+    async function probeAccount(slotId) {
+      toast("Đang kiểm tra hạn mức qua codex app-server...");
+      try {
+        await api("/api/probe", "POST", { slot_id: slotId });
+        toast("Đã cập nhật hạn mức 5h & Tuần.", "ok");
+        await fetchState();
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    }
+
+    async function refreshAll() {
+      try {
+        await api("/api/refresh-all", "POST", {});
+        toast("Đang làm mới tuần tự toàn bộ tài khoản...");
+        await fetchState();
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    }
+
+    async function setCooldown(slotId, hours) {
+      try {
+        await api("/api/cooldown", "POST", { slot_id: slotId, hours });
+        toast(hours > 0 ? "Đã đánh dấu tài khoản đang hồi 5h." : "Đã bỏ đánh dấu hồi 5h.", "ok");
+        await fetchState();
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    }
+
+    async function createShortcuts() {
+      try {
+        const res = await api("/api/shortcuts", "POST", {});
+        toast(`Đã tạo ${res.paths.length} shortcut ngoài Desktop.`, "ok");
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    }
+
+    function openModal({ title, desc, showInput, placeholder = "", value = "", confirmText = "Xác nhận", danger = false, onConfirm }) {
+      document.getElementById("modalTitle").textContent = title;
+      document.getElementById("modalDesc").textContent = desc;
+      const inp = document.getElementById("modalInput");
+      inp.style.display = showInput ? "block" : "none";
+      inp.placeholder = placeholder;
+      inp.value = value;
+      const btn = document.getElementById("modalConfirmBtn");
+      btn.textContent = confirmText;
+      btn.className = danger ? "btn-danger-cta" : "btn-primary-cta";
+      modalConfirmHandler = () => onConfirm(inp.value);
+      btn.onclick = () => modalConfirmHandler && modalConfirmHandler();
+      document.getElementById("modalBackdrop").classList.add("show");
+      if (showInput) setTimeout(() => inp.focus(), 30);
+    }
+
+    function closeModal() {
+      document.getElementById("modalBackdrop").classList.remove("show");
+      modalConfirmHandler = null;
+    }
+
+    document.addEventListener("keydown", e => {
+      if (e.key === "Escape") {
+        closeModal();
+        if (document.getElementById("loginModalBackdrop").classList.contains("show")) {
+          closeLoginModal();
+        }
+      }
+      if (e.key === "Enter" && document.getElementById("modalBackdrop").classList.contains("show")) {
+        modalConfirmHandler && modalConfirmHandler();
+      }
+    });
+
+    let loginPollTimer = null;
+    let currentAuthUrl = "";
+
+    function openAddModal() {
+      document.getElementById("loginLabelInput").value = "";
+      document.getElementById("callbackPasteInput").value = "";
+      document.getElementById("loginModalBackdrop").classList.add("show");
+      startLoginLink();
+    }
+
+    async function closeLoginModal() {
+      if (loginPollTimer) {
+        clearInterval(loginPollTimer);
+        loginPollTimer = null;
+      }
+      document.getElementById("loginModalBackdrop").classList.remove("show");
+      currentAuthUrl = "";
+      await api("/api/login/cancel", "POST", {}).catch(() => {});
+    }
+
+    async function startLoginLink() {
+      if (loginPollTimer) {
+        clearInterval(loginPollTimer);
+        loginPollTimer = null;
+      }
+      const urlInp = document.getElementById("loginUrlInput");
+      const banner = document.getElementById("loginStatusBanner");
+      const spinner = document.getElementById("loginSpinner");
+      const txt = document.getElementById("loginStatusText");
+      const copyBtn = document.getElementById("btnCopyLoginUrl");
+
+      urlInp.value = "Đang tạo link đăng nhập...";
+      currentAuthUrl = "";
+      banner.className = "login-status-pill";
+      spinner.style.display = "block";
+      txt.textContent = "Đang khởi tạo cổng chờ & lấy link OAuth từ OpenAI...";
+      copyBtn.textContent = "📋 Copy Link";
+
+      try {
+        const label = document.getElementById("loginLabelInput").value.trim();
+        const res = await api("/api/login/start", "POST", { label });
+        currentAuthUrl = res.auth_url || "";
+        urlInp.value = currentAuthUrl;
+        txt.textContent = "Sẵn sàng! Copy link dán vào GPM và đăng nhập — tool đang lắng nghe callback...";
+        loginPollTimer = setInterval(pollLoginStatus, 1000);
+      } catch (e) {
+        urlInp.value = "";
+        banner.className = "login-status-pill err";
+        spinner.style.display = "none";
+        txt.textContent = e.message;
+      }
+    }
+
+    async function pollLoginStatus() {
+      try {
+        const st = await api("/api/login/status");
+        if (st.status === "completed") {
+          if (loginPollTimer) {
+            clearInterval(loginPollTimer);
+            loginPollTimer = null;
+          }
+          const typedLabel = document.getElementById("loginLabelInput").value.trim();
+          if (typedLabel && st.slot_id && typedLabel !== st.label) {
+            await api("/api/rename", "POST", { slot_id: st.slot_id, label: typedLabel }).catch(() => {});
+          }
+          document.getElementById("loginModalBackdrop").classList.remove("show");
+          currentAuthUrl = "";
+          setFilter("all", document.getElementById("tabAll"));
+          toast(`Đã thêm tài khoản ${st.email || st.label} (${st.plan_type || "chatgpt"}) vào pool!`, "ok");
+          await fetchState();
+        } else if (st.status === "failed") {
+          if (loginPollTimer) {
+            clearInterval(loginPollTimer);
+            loginPollTimer = null;
+          }
+          const banner = document.getElementById("loginStatusBanner");
+          banner.className = "login-status-pill err";
+          document.getElementById("loginSpinner").style.display = "none";
+          document.getElementById("loginStatusText").textContent = st.error || "Đăng nhập thất bại.";
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    async function copyLoginUrl() {
+      const inp = document.getElementById("loginUrlInput");
+      if (!currentAuthUrl) return;
+      try {
+        await navigator.clipboard.writeText(currentAuthUrl);
+      } catch (_) {
+        inp.select();
+        document.execCommand("copy");
+      }
+      const btn = document.getElementById("btnCopyLoginUrl");
+      btn.textContent = "✓ Đã Copy! Dán vào GPM";
+      toast("Đã copy link đăng nhập vào clipboard.", "ok");
+      setTimeout(() => {
+        btn.textContent = "📋 Copy Link";
+      }, 2500);
+    }
+
+    async function openLoginInDefaultBrowser() {
+      if (!currentAuthUrl) return;
+      try {
+        await api("/api/login/open-browser", "POST", { auth_url: currentAuthUrl });
+        toast("Đã mở link trên trình duyệt mặc định.");
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    }
+
+    async function submitManualCallback() {
+      const val = document.getElementById("callbackPasteInput").value.trim();
+      if (!val) return;
+      try {
+        await api("/api/login/callback", "POST", { callback_url: val });
+        toast("Đã chuyển callback thành công, đang hoàn tất lưu tài khoản...", "ok");
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    }
+
+    function openRenameModal(slotId, curLabel) {
+      openModal({
+        title: "Đổi nhãn tài khoản",
+        desc: "Đặt tên gợi nhớ để dễ phân biệt khi đổi acc:",
+        showInput: true,
+        value: curLabel,
+        confirmText: "Lưu nhãn",
+        onConfirm: async (label) => {
+          closeModal();
+          try {
+            await api("/api/rename", "POST", { slot_id: slotId, label });
+            toast("Đã cập nhật nhãn tài khoản.", "ok");
+            await fetchState();
+          } catch (e) {
+            toast(e.message, "err");
+          }
+        }
+      });
+    }
+
+    function openRemoveModal(slotId, name) {
+      openModal({
+        title: "Xóa tài khoản khỏi pool",
+        desc: `Bạn có chắc muốn xóa '${name}' khỏi kho Codex Switcher? (Không xóa lịch sử chat hay tài khoản OpenAI.)`,
+        showInput: false,
+        confirmText: "Xóa khỏi pool",
+        danger: true,
+        onConfirm: async () => {
+          closeModal();
+          try {
+            await api("/api/remove", "POST", { slot_id: slotId });
+            toast(`Đã xóa ${name} khỏi pool.`, "ok");
+            await fetchState();
+          } catch (e) {
+            toast(e.message, "err");
+          }
+        }
+      });
+    }
+
+    // Boot + Heartbeat + Live 1s countdowns
+    fetchState();
+    setInterval(() => {
+      if (currentState) renderState();
+    }, 1000);
+    setInterval(() => {
+      const fastPoll = currentState && currentState.refresh_progress && currentState.refresh_progress.running;
+      if (fastPoll) {
+        fetchState();
+      } else {
+        api("/api/heartbeat", "POST", {}).catch(() => {});
+      }
+    }, 2000);
+    setInterval(fetchState, 15000);
+
+    window.addEventListener("pagehide", () => {
+      const blob = new Blob([JSON.stringify({ token: TOKEN })], { type: "application/json" });
+      navigator.sendBeacon(`/api/shutdown?token=${encodeURIComponent(TOKEN)}`, blob);
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,28 @@
+[package]
+name = "codex-switcher"
+version = "2.0.0"
+edition = "2021"
+description = "Fast native Rust 1-Click account switcher and 5h/Weekly quota manager for OpenAI Codex Desktop"
+
+[lib]
+name = "codex_switcher"
+path = "src/lib.rs"
+
+[[bin]]
+name = "Codex-Switcher"
+path = "src/main.rs"
+
+[[bin]]
+name = "Codex-1Click-Next"
+path = "src/bin/oneclick.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+windows-sys = { version = "0.59", features = ["Win32_UI_WindowsAndMessaging", "Win32_Security_Cryptography", "Win32_System_Console"] }
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = "thin"
