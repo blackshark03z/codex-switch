@@ -8,7 +8,8 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,6 +26,18 @@ const EXCLUDED_SERVICE_EXES: &[&str] = &[
     "elevation_service.exe",
     "elevated_tracing_service.exe",
 ];
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn vault_state_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn switch_op_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -580,14 +593,20 @@ pub fn compute_effective_quota(record: &AccountRecord, now: Option<i64>) -> Effe
 
 fn atomic_write_json<T: Serialize + ?Sized>(path: &Path, data: &T) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Không thể tạo thư mục {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Không thể tạo thư mục {}: {e}", parent.display()))?;
     }
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("data.json");
-    let tmp_path = path.with_file_name(format!("{file_name}.{}.switcher-tmp", std::process::id()));
-    let content = serde_json::to_string_pretty(data).map_err(|e| format!("Lỗi serialize JSON: {e}"))?;
+    let seq = TMP_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+    let tmp_path = path.with_file_name(format!(
+        "{file_name}.{}.{seq}.switcher-tmp",
+        std::process::id()
+    ));
+    let content =
+        serde_json::to_string_pretty(data).map_err(|e| format!("Lỗi serialize JSON: {e}"))?;
 
     {
         let mut f = File::create(&tmp_path)
@@ -598,8 +617,23 @@ fn atomic_write_json<T: Serialize + ?Sized>(path: &Path, data: &T) -> Result<(),
             .map_err(|e| format!("Lỗi fsync {}: {e}", tmp_path.display()))?;
     }
 
-    fs::rename(&tmp_path, path)
-        .map_err(|e| format!("Không thể thay thế nguyên tử {}: {e}", path.display()))
+    let mut last_err = None;
+    for attempt in 0..8 {
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 7 {
+                    thread::sleep(Duration::from_millis(30));
+                }
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp_path);
+    let err = last_err
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    Err(format!("Không thể thay thế nguyên tử {}: {err}", path.display()))
 }
 
 fn read_json_value(path: &Path) -> Result<Value, String> {
@@ -804,7 +838,8 @@ impl VaultManager {
     }
 
     pub fn reconcile_and_migrate_vault(&self) {
-        let mut state = self.load_state();
+        let _guard = vault_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.load_state_unlocked().unwrap_or_default();
         let mut changed = false;
 
         if let Ok(entries) = fs::read_dir(&self.profiles_dir) {
@@ -829,9 +864,37 @@ impl VaultManager {
                 let Ok(meta) = inspect_auth_data(&auth_val) else {
                     continue;
                 };
-                if meta.slot_id != old_slot {
-                    let new_slot = meta.slot_id.clone();
-                    if atomic_write_json(&self.profile_auth_path(&new_slot), &auth_val).is_err() {
+                if meta.slot_id == old_slot {
+                    if !state.accounts.contains_key(&old_slot)
+                        && self
+                            .upsert_account_from_auth(&mut state, &auth_val, "", false)
+                            .is_ok()
+                    {
+                        changed = true;
+                    }
+                    continue;
+                }
+
+                let new_slot = meta.slot_id.clone();
+                let new_auth_path = self.profile_auth_path(&new_slot);
+                let target_already_present =
+                    new_auth_path.is_file() && state.accounts.contains_key(&new_slot);
+
+                if target_already_present {
+                    if let Ok(existing_auth) = read_json_value(&new_auth_path) {
+                        if let Ok(existing_meta) = inspect_auth_data(&existing_auth) {
+                            if !meta.last_refresh.is_empty()
+                                && meta.last_refresh > existing_meta.last_refresh
+                            {
+                                let _ = atomic_write_json(&new_auth_path, &auth_val);
+                            }
+                        }
+                    }
+                    state.accounts.remove(&old_slot);
+                    let _ = fs::remove_dir_all(&old_dir);
+                    changed = true;
+                } else {
+                    if atomic_write_json(&new_auth_path, &auth_val).is_err() {
                         continue;
                     }
                     let old_rec = state.accounts.remove(&old_slot);
@@ -906,7 +969,7 @@ impl VaultManager {
         }
 
         if changed {
-            let _ = self.save_state(&state);
+            let _ = self.save_state_unlocked(&state);
         }
     }
 
@@ -954,26 +1017,54 @@ impl VaultManager {
         let _ = icacls_cmd.output();
     }
 
-    pub fn load_state(&self) -> VaultState {
+    fn load_state_unlocked(&self) -> Result<VaultState, String> {
         if !self.state_path.is_file() {
-            return VaultState::default();
+            return Ok(VaultState::default());
         }
-        let Ok(raw) = fs::read_to_string(&self.state_path) else {
-            return VaultState::default();
-        };
-        serde_json::from_str::<VaultState>(&raw).unwrap_or_default()
+        let mut last_err = String::new();
+        for attempt in 0..5 {
+            match fs::read_to_string(&self.state_path) {
+                Ok(raw) => match serde_json::from_str::<VaultState>(&raw) {
+                    Ok(st) => return Ok(st),
+                    Err(e) => last_err = format!("Lỗi parse state.json: {e}"),
+                },
+                Err(e) => last_err = format!("Lỗi đọc state.json: {e}"),
+            }
+            if attempt < 4 {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        Err(last_err)
     }
 
-    pub fn save_state(&self, state: &VaultState) -> Result<(), String> {
+    fn save_state_unlocked(&self, state: &VaultState) -> Result<(), String> {
         atomic_write_json(&self.state_path, state)
     }
 
+    pub fn load_state(&self) -> VaultState {
+        let _guard = vault_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        self.load_state_unlocked().unwrap_or_default()
+    }
+
+    pub fn save_state(&self, state: &VaultState) -> Result<(), String> {
+        let _guard = vault_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        self.save_state_unlocked(state)
+    }
+
     pub fn get_installation(&self) -> Result<CodexInstallation, String> {
-        let mut state = self.load_state();
-        let inst = discover_codex_installation(state.codex_installation.as_ref())?;
-        if state.codex_installation.as_ref() != Some(&inst) {
-            state.codex_installation = Some(inst.clone());
-            let _ = self.save_state(&state);
+        let cached = {
+            let _guard = vault_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            self.load_state_unlocked()
+                .ok()
+                .and_then(|s| s.codex_installation)
+        };
+        let inst = discover_codex_installation(cached.as_ref())?;
+        if cached.as_ref() != Some(&inst) {
+            let _guard = vault_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(mut state) = self.load_state_unlocked() {
+                state.codex_installation = Some(inst.clone());
+                let _ = self.save_state_unlocked(&state);
+            }
         }
         Ok(inst)
     }
@@ -1075,29 +1166,35 @@ impl VaultManager {
             atomic_write_json(&self.backups_dir.join("prev_auth.json"), &auth_val)?;
         }
 
-        let mut state = self.load_state();
-        let rec = self.upsert_account_from_auth(&mut state, &auth_val, "", true)?;
-        let slot_id = rec.slot_id.clone();
-        state.active_slot_id = slot_id.clone();
-        self.save_state(&state)?;
+        let (rec, slot_id) = {
+            let _guard = vault_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.load_state_unlocked()?;
+            let rec = self.upsert_account_from_auth(&mut state, &auth_val, "", true)?;
+            let slot_id = rec.slot_id.clone();
+            state.active_slot_id = slot_id.clone();
+            self.save_state_unlocked(&state)?;
+            (rec, slot_id)
+        };
         let _ = self.sync_active_quota_from_rollouts();
         Ok(self.get_account(&slot_id).or(Some(rec)))
     }
 
     pub fn set_label(&self, slot_id: &str, label: &str) -> Result<AccountRecord, String> {
-        let mut state = self.load_state();
+        let _guard = vault_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.load_state_unlocked()?;
         let rec = state
             .accounts
             .get_mut(slot_id)
             .ok_or_else(|| format!("Không tìm thấy tài khoản {slot_id}"))?;
         rec.label = label.trim().to_string();
         let cloned = rec.clone();
-        self.save_state(&state)?;
+        self.save_state_unlocked(&state)?;
         Ok(cloned)
     }
 
     pub fn set_manual_cooldown(&self, slot_id: &str, hours: f64) -> Result<AccountRecord, String> {
-        let mut state = self.load_state();
+        let _guard = vault_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.load_state_unlocked()?;
         let rec = state
             .accounts
             .get_mut(slot_id)
@@ -1109,17 +1206,20 @@ impl VaultManager {
             0
         };
         let cloned = rec.clone();
-        self.save_state(&state)?;
+        self.save_state_unlocked(&state)?;
         Ok(cloned)
     }
 
     pub fn remove_account(&self, slot_id: &str) -> Result<(), String> {
-        let mut state = self.load_state();
-        state.accounts.remove(slot_id);
-        if state.active_slot_id == slot_id {
-            state.active_slot_id.clear();
+        {
+            let _guard = vault_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.load_state_unlocked()?;
+            state.accounts.remove(slot_id);
+            if state.active_slot_id == slot_id {
+                state.active_slot_id.clear();
+            }
+            self.save_state_unlocked(&state)?;
         }
-        self.save_state(&state)?;
         let prof_dir = self.profiles_dir.join(slot_id);
         if prof_dir.exists() {
             let _ = fs::remove_dir_all(prof_dir);
@@ -1198,15 +1298,18 @@ impl VaultManager {
 
     pub fn sync_active_quota_from_rollouts(&self) -> Option<AccountRecord> {
         let live_slot = self.get_live_owner_slot_id()?;
-        let mut state = self.load_state();
-        let rec_existing = state.accounts.get(&live_slot)?.clone();
+        let (switched_at, prev_sync_at, existing_snapshot) = {
+            let _guard = vault_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            let state = self.load_state_unlocked().ok()?;
+            let rec = state.accounts.get(&live_slot)?.clone();
+            (state.active_switched_at, rec.last_quota_sync_at, rec)
+        };
 
         let sessions_dir = self.codex_home.join("sessions");
         if !sessions_dir.is_dir() {
             return None;
         }
 
-        let switched_at = state.active_switched_at;
         let mut files: Vec<(i64, PathBuf)> = Vec::new();
         collect_jsonl_files(&sessions_dir, switched_at, &mut files);
         if files.is_empty() {
@@ -1218,10 +1321,20 @@ impl VaultManager {
             let Some(rate_limits) = extract_latest_rate_limits_from_jsonl(&path) else {
                 continue;
             };
-            if mtime <= rec_existing.last_quota_sync_at && rec_existing.last_quota_sync_at > 0 {
-                return Some(rec_existing);
+            if mtime <= prev_sync_at && prev_sync_at > 0 {
+                return Some(existing_snapshot);
             }
-            let mut rec = rec_existing.clone();
+            if self.get_live_owner_slot_id().as_deref() != Some(live_slot.as_str()) {
+                return None;
+            }
+            let _guard = vault_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.load_state_unlocked().ok()?;
+            let Some(rec) = state.accounts.get_mut(&live_slot) else {
+                return None;
+            };
+            if mtime <= rec.last_quota_sync_at && rec.last_quota_sync_at > 0 {
+                return Some(rec.clone());
+            }
             if let Some(pri) = rate_limits.get("primary").and_then(|v| v.as_object()) {
                 rec.primary = QuotaWindow {
                     used_percent: pri.get("used_percent").and_then(|v| v.as_f64()),
@@ -1242,9 +1355,9 @@ impl VaultManager {
                 }
             }
             rec.last_quota_sync_at = mtime;
-            state.accounts.insert(live_slot, rec.clone());
-            let _ = self.save_state(&state);
-            return Some(rec);
+            let updated = rec.clone();
+            let _ = self.save_state_unlocked(&state);
+            return Some(updated);
         }
         None
     }
@@ -1256,52 +1369,64 @@ impl VaultManager {
         }
 
         let inst = self.get_installation()?;
-        let live_slot = self.get_live_owner_slot_id();
-        let mut rec = self
-            .get_account(slot_id)
-            .ok_or_else(|| format!("Slot {slot_id} chưa được đăng ký trong state.json"))?;
+        if self.get_account(slot_id).is_none() {
+            return Err(format!("Slot {slot_id} chưa được đăng ký trong state.json"));
+        }
+
+        // Choose the freshest verified auth.json for this exact slot_id.
+        let mut source_auth = read_json_value(&prof_auth)?;
+        let live_auth = self.codex_home.join("auth.json");
+        if live_auth.is_file() {
+            if let Ok(live_val) = read_json_value(&live_auth) {
+                if let Ok(live_meta) = inspect_auth_data(&live_val) {
+                    if live_meta.slot_id == slot_id {
+                        source_auth = live_val;
+                    }
+                }
+            }
+        }
+
+        // Always probe in an isolated unique directory so concurrent switches or probes
+        // can NEVER cross-contaminate or overwrite another account's auth.json.
+        let seq = TMP_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+        let slot_probe = self
+            .probe_home_dir
+            .join(format!("{slot_id}_{}_{seq}", std::process::id()));
+        fs::create_dir_all(&slot_probe)
+            .map_err(|e| format!("Không thể tạo probe_home: {e}"))?;
+        let cfg_path = slot_probe.join("config.toml");
+        let _ = fs::write(&cfg_path, "cli_auth_credentials_store = \"file\"\n");
+
+        let probe_auth = slot_probe.join("auth.json");
+        if let Err(e) = atomic_write_json(&probe_auth, &source_auth) {
+            let _ = fs::remove_dir_all(&slot_probe);
+            return Err(e);
+        }
 
         let timeout = Duration::from_secs(timeout_secs);
-        let (acct_res, rl_res) = if live_slot.as_deref() == Some(slot_id) {
-            let res = run_app_server_probe(&inst.cli_exe, &self.codex_home, timeout)?;
-            let live_auth = self.codex_home.join("auth.json");
-            if live_auth.is_file() {
-                if let Ok(val) = read_json_value(&live_auth) {
-                    let _ = atomic_write_json(&prof_auth, &val);
+        let probe_res = run_app_server_probe(&inst.cli_exe, &slot_probe, timeout);
+        if probe_auth.is_file() {
+            if let Ok(updated) = read_json_value(&probe_auth) {
+                if let Ok(updated_meta) = inspect_auth_data(&updated) {
+                    if updated_meta.slot_id == slot_id {
+                        let _ = atomic_write_json(&prof_auth, &updated);
+                    }
                 }
             }
-            res
-        } else {
-            let slot_probe = self.probe_home_dir.join(slot_id);
-            fs::create_dir_all(&slot_probe)
-                .map_err(|e| format!("Không thể tạo probe_home: {e}"))?;
-            let cfg_path = slot_probe.join("config.toml");
-            let _ = fs::write(&cfg_path, "cli_auth_credentials_store = \"file\"\n");
+        }
+        let _ = fs::remove_dir_all(&slot_probe);
+        let (acct_res, rl_res) = probe_res?;
 
-            let probe_auth = slot_probe.join("auth.json");
-            let prof_val = read_json_value(&prof_auth)?;
-            atomic_write_json(&probe_auth, &prof_val)?;
-
-            let probe_res = run_app_server_probe(&inst.cli_exe, &slot_probe, timeout);
-            if probe_auth.is_file() {
-                if let Ok(updated) = read_json_value(&probe_auth) {
-                    let _ = atomic_write_json(&prof_auth, &updated);
-                }
-            }
-            for leftover in ["auth.json", "auth.json.lock", "auth.lock"] {
-                let p = slot_probe.join(leftover);
-                if p.exists() {
-                    let _ = fs::remove_file(p);
-                }
-            }
-            probe_res?
-        };
-
-        self.apply_app_server_probe_result(&mut rec, &acct_res, &rl_res);
-        let mut state = self.load_state();
-        state.accounts.insert(slot_id.to_string(), rec.clone());
-        self.save_state(&state)?;
-        Ok(rec)
+        let _guard = vault_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.load_state_unlocked()?;
+        let rec = state
+            .accounts
+            .get_mut(slot_id)
+            .ok_or_else(|| format!("Slot {slot_id} không còn trong state.json"))?;
+        self.apply_app_server_probe_result(rec, &acct_res, &rl_res);
+        let cloned = rec.clone();
+        self.save_state_unlocked(&state)?;
+        Ok(cloned)
     }
 
     pub fn refresh_all_accounts<F>(
@@ -1372,22 +1497,34 @@ impl VaultManager {
         }
 
         let auth_val = read_json_value(&staging_auth)?;
-        let mut state = self.load_state();
-        let mut rec = self.upsert_account_from_auth(&mut state, &auth_val, label, false)?;
-        self.save_state(&state)?;
+        let mut rec = {
+            let _guard = vault_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.load_state_unlocked()?;
+            let rec = self.upsert_account_from_auth(&mut state, &auth_val, label, false)?;
+            self.save_state_unlocked(&state)?;
+            rec
+        };
 
         if let Ok((acct_res, rl_res)) =
             run_app_server_probe(&inst.cli_exe, &self.login_staging_dir, Duration::from_secs(15))
         {
             if staging_auth.is_file() {
                 if let Ok(updated) = read_json_value(&staging_auth) {
-                    let _ = atomic_write_json(&self.profile_auth_path(&rec.slot_id), &updated);
+                    if inspect_auth_data(&updated).map(|m| m.slot_id) == Ok(rec.slot_id.clone()) {
+                        let _ = atomic_write_json(&self.profile_auth_path(&rec.slot_id), &updated);
+                    }
                 }
             }
-            self.apply_app_server_probe_result(&mut rec, &acct_res, &rl_res);
-            let mut st2 = self.load_state();
-            st2.accounts.insert(rec.slot_id.clone(), rec.clone());
-            let _ = self.save_state(&st2);
+            let _guard = vault_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(mut st2) = self.load_state_unlocked() {
+                let target = st2
+                    .accounts
+                    .entry(rec.slot_id.clone())
+                    .or_insert_with(|| rec.clone());
+                self.apply_app_server_probe_result(target, &acct_res, &rl_res);
+                rec = target.clone();
+                let _ = self.save_state_unlocked(&st2);
+            }
         }
 
         let _ = fs::remove_file(&staging_auth);
@@ -1623,10 +1760,15 @@ impl VaultManager {
 
             match read_json_value(&staging_auth) {
                 Ok(auth_val) => {
-                    let mut st = vault_bg.load_state();
-                    match vault_bg.upsert_account_from_auth(&mut st, &auth_val, &label_bg, false) {
+                    let save_res: Result<AccountRecord, String> = (|| {
+                        let _guard = vault_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+                        let mut st = vault_bg.load_state_unlocked()?;
+                        let rec = vault_bg.upsert_account_from_auth(&mut st, &auth_val, &label_bg, false)?;
+                        vault_bg.save_state_unlocked(&st)?;
+                        Ok(rec)
+                    })();
+                    match save_res {
                         Ok(mut rec) => {
-                            let _ = vault_bg.save_state(&st);
                             if let Ok((acct_res, rl_res)) = run_app_server_probe(
                                 &cli_bg,
                                 &vault_bg.login_staging_dir,
@@ -1634,16 +1776,31 @@ impl VaultManager {
                             ) {
                                 if staging_auth.is_file() {
                                     if let Ok(updated) = read_json_value(&staging_auth) {
-                                        let _ = atomic_write_json(
-                                            &vault_bg.profile_auth_path(&rec.slot_id),
-                                            &updated,
-                                        );
+                                        if inspect_auth_data(&updated).map(|m| m.slot_id)
+                                            == Ok(rec.slot_id.clone())
+                                        {
+                                            let _ = atomic_write_json(
+                                                &vault_bg.profile_auth_path(&rec.slot_id),
+                                                &updated,
+                                            );
+                                        }
                                     }
                                 }
-                                vault_bg.apply_app_server_probe_result(&mut rec, &acct_res, &rl_res);
-                                let mut st2 = vault_bg.load_state();
-                                st2.accounts.insert(rec.slot_id.clone(), rec.clone());
-                                let _ = vault_bg.save_state(&st2);
+                                let _guard =
+                                    vault_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+                                if let Ok(mut st2) = vault_bg.load_state_unlocked() {
+                                    let target = st2
+                                        .accounts
+                                        .entry(rec.slot_id.clone())
+                                        .or_insert_with(|| rec.clone());
+                                    vault_bg.apply_app_server_probe_result(
+                                        target,
+                                        &acct_res,
+                                        &rl_res,
+                                    );
+                                    rec = target.clone();
+                                    let _ = vault_bg.save_state_unlocked(&st2);
+                                }
                             }
                             if let Ok(mut s) = snapshot.lock() {
                                 s.status = "completed".to_string();
@@ -1752,11 +1909,12 @@ impl VaultManager {
         if !cfg!(windows) {
             return Vec::new();
         }
-        let Ok(inst) = self.get_installation() else {
-            return Vec::new();
-        };
-        let prefix = inst.install_location.to_lowercase();
-        let ps_cmd = "Get-CimInstance Win32_Process | Where-Object { $_.SessionId -ne 0 -and $_.ExecutablePath } | Select-Object ProcessId, Name, ExecutablePath | ConvertTo-Json -Compress";
+        let prefix = self
+            .get_installation()
+            .map(|i| i.install_location.to_lowercase())
+            .unwrap_or_default();
+        let my_pid = std::process::id() as u64;
+        let ps_cmd = "Get-CimInstance Win32_Process | Where-Object { $_.SessionId -ne 0 -and $_.ExecutablePath } | Select-Object ProcessId, ParentProcessId, Name, ExecutablePath | ConvertTo-Json -Compress";
         let mut cmd = Command::new("powershell.exe");
         cmd.args(["-NoProfile", "-Command", ps_cmd]);
         configure_hidden(&mut cmd);
@@ -1788,14 +1946,23 @@ impl VaultManager {
             if exe.is_empty() || EXCLUDED_SERVICE_EXES.contains(&lower_name.as_str()) {
                 continue;
             }
-            if exe.to_lowercase().starts_with(&prefix) {
-                if let Some(pid) = item.get("ProcessId").and_then(|v| v.as_u64()) {
-                    matched.push(ProcessEntry {
-                        pid: pid as u32,
-                        name,
-                        path: exe,
-                    });
-                }
+            let Some(pid) = item.get("ProcessId").and_then(|v| v.as_u64()) else {
+                continue;
+            };
+            let ppid = item.get("ParentProcessId").and_then(|v| v.as_u64()).unwrap_or(0);
+            if pid == my_pid || ppid == my_pid {
+                continue;
+            }
+            let exe_lower = exe.to_lowercase();
+            let in_install_dir = !prefix.is_empty() && exe_lower.starts_with(&prefix);
+            let is_windowsapps_codex =
+                exe_lower.contains("\\windowsapps\\openai.codex_") && lower_name == "codex.exe";
+            if in_install_dir || is_windowsapps_codex {
+                matched.push(ProcessEntry {
+                    pid: pid as u32,
+                    name,
+                    path: exe,
+                });
             }
         }
         matched
@@ -1805,13 +1972,13 @@ impl VaultManager {
         !self.list_user_codex_pids().is_empty()
     }
 
-    pub fn close_codex_desktop_gracefully(&self, timeout: Duration) {
+    fn close_codex_desktop_and_verify(&self, timeout: Duration) -> Result<(), String> {
         if !cfg!(windows) {
-            return;
+            return Ok(());
         }
         let procs = self.list_user_codex_pids();
         if procs.is_empty() {
-            return;
+            return Ok(());
         }
         for p in &procs {
             let mut cmd = Command::new("taskkill");
@@ -1822,17 +1989,41 @@ impl VaultManager {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             if self.list_user_codex_pids().is_empty() {
-                return;
+                return Ok(());
             }
             thread::sleep(Duration::from_millis(250));
         }
-        for p in self.list_user_codex_pids() {
-            let mut cmd = Command::new("taskkill");
-            cmd.args(["/F", "/PID", &p.pid.to_string()]);
-            configure_hidden(&mut cmd);
-            let _ = cmd.output();
+
+        for round in 0..2 {
+            let remaining = self.list_user_codex_pids();
+            if remaining.is_empty() {
+                return Ok(());
+            }
+            for p in remaining {
+                let mut cmd = Command::new("taskkill");
+                cmd.args(["/F", "/T", "/PID", &p.pid.to_string()]);
+                configure_hidden(&mut cmd);
+                let _ = cmd.output();
+            }
+            let verify_deadline = Instant::now() + Duration::from_millis(1200);
+            while Instant::now() < verify_deadline {
+                if self.list_user_codex_pids().is_empty() {
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+            if round == 1 && !self.list_user_codex_pids().is_empty() {
+                return Err(
+                    "Không thể đóng hoàn toàn OpenAI Codex Desktop (app có thể đang chạy quyền Administrator). Hãy đóng Codex Desktop thủ công rồi bấm đổi lại."
+                        .to_string(),
+                );
+            }
         }
-        thread::sleep(Duration::from_millis(300));
+        Ok(())
+    }
+
+    pub fn close_codex_desktop_gracefully(&self, timeout: Duration) {
+        let _ = self.close_codex_desktop_and_verify(timeout);
     }
 
     pub fn launch_codex_desktop(&self) -> Result<(), String> {
@@ -1848,7 +2039,7 @@ impl VaultManager {
         Ok(())
     }
 
-    pub fn switch_to_account(
+    fn switch_to_account_inner(
         &self,
         target_slot_id: &str,
         mark_current_5h_hit: bool,
@@ -1859,8 +2050,17 @@ impl VaultManager {
             return Err(format!("Không tìm thấy auth.json của tài khoản {target_slot_id}"));
         }
 
+        let target_auth_val = read_json_value(&target_auth_path)?;
+        let target_meta = inspect_auth_data(&target_auth_val)?;
+        if target_meta.slot_id != target_slot_id {
+            return Err(format!(
+                "File auth.json của slot {target_slot_id} không khớp danh tính ({}). Hãy đóng và mở lại Codex Switcher để đồng bộ lại kho.",
+                target_meta.slot_id
+            ));
+        }
+
         if restart_app {
-            self.close_codex_desktop_gracefully(Duration::from_millis(3500));
+            self.close_codex_desktop_and_verify(Duration::from_millis(3000))?;
         }
 
         let outgoing = self.sync_current_auth_to_vault(true)?;
@@ -1872,35 +2072,49 @@ impl VaultManager {
                 let already_5h = eff_out.raw_effective_5h.map_or(false, |v| v >= 95.0)
                     && out_rec.primary.resets_at.map_or(false, |r| r > now_ts);
                 if !already_5h {
-                    let mut state = self.load_state();
+                    let _guard = vault_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+                    let mut state = self.load_state_unlocked()?;
                     if let Some(mut raw_out) = state.accounts.get(&out_rec.slot_id).cloned() {
                         raw_out.manual_cooldown_until = match raw_out.primary.resets_at {
                             Some(pr) if pr > now_ts => pr,
                             _ => now_ts + 5 * 3600,
                         };
                         state.accounts.insert(out_rec.slot_id, raw_out);
-                        self.save_state(&state)?;
+                        self.save_state_unlocked(&state)?;
                     }
                 }
             }
         }
 
-        let target_auth_val = read_json_value(&target_auth_path)?;
         fs::create_dir_all(&self.codex_home)
             .map_err(|e| format!("Không thể tạo thư mục .codex: {e}"))?;
-        atomic_write_json(&self.codex_home.join("auth.json"), &target_auth_val)?;
+        let live_auth_path = self.codex_home.join("auth.json");
+        atomic_write_json(&live_auth_path, &target_auth_val)?;
 
-        let mut state = self.load_state();
-        let target_rec = if let Some(mut existing) = state.accounts.get(target_slot_id).cloned() {
-            existing.last_used_at = now_ts;
-            state.accounts.insert(target_slot_id.to_string(), existing.clone());
-            existing
-        } else {
-            self.upsert_account_from_auth(&mut state, &target_auth_val, "", true)?
+        let written_val = read_json_value(&live_auth_path)?;
+        let written_meta = inspect_auth_data(&written_val)?;
+        if written_meta.slot_id != target_slot_id {
+            return Err(format!(
+                "Ghi ~/.codex/auth.json không khớp tài khoản đích (mong đợi {target_slot_id}, đọc lại thấy {}).",
+                written_meta.slot_id
+            ));
+        }
+
+        let target_rec = {
+            let _guard = vault_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.load_state_unlocked()?;
+            let rec = if let Some(mut existing) = state.accounts.get(target_slot_id).cloned() {
+                existing.last_used_at = now_ts;
+                state.accounts.insert(target_slot_id.to_string(), existing.clone());
+                existing
+            } else {
+                self.upsert_account_from_auth(&mut state, &target_auth_val, "", true)?
+            };
+            state.active_slot_id = target_slot_id.to_string();
+            state.active_switched_at = now_ts;
+            self.save_state_unlocked(&state)?;
+            rec
         };
-        state.active_slot_id = target_slot_id.to_string();
-        state.active_switched_at = now_ts;
-        self.save_state(&state)?;
 
         if restart_app {
             self.launch_codex_desktop()?;
@@ -1909,18 +2123,30 @@ impl VaultManager {
         Ok(target_rec)
     }
 
+    pub fn switch_to_account(
+        &self,
+        target_slot_id: &str,
+        mark_current_5h_hit: bool,
+        restart_app: bool,
+    ) -> Result<AccountRecord, String> {
+        let _sw_guard = switch_op_lock().lock().unwrap_or_else(|e| e.into_inner());
+        self.switch_to_account_inner(target_slot_id, mark_current_5h_hit, restart_app)
+    }
+
     pub fn rotate_to_best_account(
         &self,
         mark_current_5h_hit: bool,
         restart_app: bool,
     ) -> Result<(AccountRecord, String), String> {
+        let _sw_guard = switch_op_lock().lock().unwrap_or_else(|e| e.into_inner());
         let current = self.sync_current_auth_to_vault(false)?;
         let exclude = current
             .map(|c| c.slot_id)
             .or_else(|| self.get_live_owner_slot_id());
         let (best_opt, reason) = self.select_best_next_account(exclude.as_deref(), None);
         let best = best_opt.ok_or(reason.clone())?;
-        let switched = self.switch_to_account(&best.slot_id, mark_current_5h_hit, restart_app)?;
+        let switched =
+            self.switch_to_account_inner(&best.slot_id, mark_current_5h_hit, restart_app)?;
         Ok((switched, reason))
     }
 }
@@ -2283,6 +2509,117 @@ mod tests {
         let rec = vault.sync_current_auth_to_vault(false).unwrap().unwrap();
         assert_eq!(rec.primary.used_percent, Some(42.0));
         assert_eq!(rec.secondary.used_percent, Some(17.0));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_reconcile_recovers_orphaned_profile_missing_from_state() {
+        let root = temp_dir("orphan_profile");
+        let vault_dir = root.join("vault");
+        let codex_home = root.join("codex_home");
+        fs::create_dir_all(&codex_home).unwrap();
+
+        let shared_ws = "00000000-1111-2222-3333-444444444444";
+        let user1 = make_auth(shared_ws, "ownerAlpha123456", "one@example.com", "team", "rt1");
+        let user2 = make_auth(shared_ws, "ownerBeta7890123", "two@example.com", "team", "rt2");
+        let slot1 = inspect_auth_data(&user1).unwrap().slot_id;
+        let slot2 = inspect_auth_data(&user2).unwrap().slot_id;
+
+        // Write both profiles to disk, but state.json only knows about slot1.
+        let vault1 = VaultManager::new(Some(vault_dir.clone()), Some(codex_home.clone()), false).unwrap();
+        let mut st = vault1.load_state();
+        vault1.upsert_account_from_auth(&mut st, &user1, "Acc1", false).unwrap();
+        vault1.save_state(&st).unwrap();
+        atomic_write_json(&vault1.profile_auth_path(&slot2), &user2).unwrap();
+
+        // Reopening must recover slot2 from profiles/<slot2>/auth.json.
+        let vault2 = VaultManager::new(Some(vault_dir), Some(codex_home), false).unwrap();
+        let accounts = vault2.list_accounts();
+        assert_eq!(accounts.len(), 2);
+        let slots: Vec<String> = accounts.into_iter().map(|a| a.slot_id).collect();
+        assert!(slots.contains(&slot1));
+        assert!(slots.contains(&slot2));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_reconcile_preserves_existing_metadata_when_duplicate_dir_migrates() {
+        let root = temp_dir("dup_meta");
+        let vault_dir = root.join("vault");
+        let codex_home = root.join("codex_home");
+        fs::create_dir_all(&codex_home).unwrap();
+
+        let shared_ws = "00000000-1111-2222-3333-444444444444";
+        let user1 = make_auth(shared_ws, "ownerAlpha123456", "one@example.com", "team", "rt1");
+        let slot1 = inspect_auth_data(&user1).unwrap().slot_id;
+
+        let vault1 = VaultManager::new(Some(vault_dir.clone()), Some(codex_home.clone()), false).unwrap();
+        let mut st = vault1.load_state();
+        let mut rec = vault1.upsert_account_from_auth(&mut st, &user1, "CustomLabel", false).unwrap();
+        rec.secondary.used_percent = Some(33.0);
+        st.accounts.insert(slot1.clone(), rec);
+        vault1.save_state(&st).unwrap();
+
+        // Simulate a stale/corrupted duplicate folder holding user1's auth.json.
+        atomic_write_json(&vault1.profile_auth_path("stale_other_slot"), &user1).unwrap();
+
+        let vault2 = VaultManager::new(Some(vault_dir), Some(codex_home), false).unwrap();
+        let restored = vault2.get_account(&slot1).unwrap();
+        assert_eq!(restored.label, "CustomLabel");
+        assert_eq!(restored.secondary.used_percent, Some(33.0));
+        assert!(!vault2.profiles_dir.join("stale_other_slot").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_concurrent_state_mutations_do_not_drop_accounts() {
+        let root = temp_dir("concurrent");
+        let vault = VaultManager::new(Some(root.join("vault")), Some(root.join("codex_home")), false).unwrap();
+
+        let shared_ws = "00000000-1111-2222-3333-444444444444";
+        let mut slots = Vec::new();
+        {
+            let mut st = vault.load_state();
+            for i in 0..5 {
+                let auth = make_auth(
+                    shared_ws,
+                    &format!("ownerUser000000{i}"),
+                    &format!("u{i}@example.com"),
+                    "team",
+                    &format!("rt{i}"),
+                );
+                let rec = vault
+                    .upsert_account_from_auth(&mut st, &auth, &format!("Acc-{i}"), false)
+                    .unwrap();
+                slots.push(rec.slot_id);
+            }
+            vault.save_state(&st).unwrap();
+        }
+
+        let mut handles = Vec::new();
+        for (idx, sid) in slots.iter().cloned().enumerate() {
+            let v = vault.clone();
+            handles.push(thread::spawn(move || {
+                for step in 0..10 {
+                    v.set_label(&sid, &format!("Acc-{idx}-{step}")).unwrap();
+                    v.set_manual_cooldown(&sid, if step % 2 == 0 { 1.0 } else { 0.0 })
+                        .unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let final_accounts = vault.list_accounts();
+        assert_eq!(final_accounts.len(), 5);
+        for (idx, sid) in slots.iter().enumerate() {
+            let rec = vault.get_account(sid).unwrap();
+            assert_eq!(rec.label, format!("Acc-{idx}-9"));
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

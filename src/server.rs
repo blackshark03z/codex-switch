@@ -10,7 +10,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -633,7 +633,7 @@ pub fn find_edge_or_chrome() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-pub fn open_app_window(url: &str, profile_dir: &Path) {
+pub fn open_app_window(url: &str, profile_dir: &Path) -> Option<Child> {
     let _ = fs::create_dir_all(profile_dir);
     if let Some(browser) = find_edge_or_chrome() {
         let mut cmd = Command::new(browser);
@@ -645,12 +645,15 @@ pub fn open_app_window(url: &str, profile_dir: &Path) {
             "--no-default-browser-check",
             "--disable-extensions",
             "--disable-sync",
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
+            "--disable-backgrounding-occluded-windows",
             "--disable-features=Translate,msEdgeSidebarV2,msHubApps",
         ]);
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
-        if cmd.spawn().is_ok() {
-            return;
+        if let Ok(child) = cmd.spawn() {
+            return Some(child);
         }
     }
     let mut cmd = Command::new("explorer.exe");
@@ -658,6 +661,32 @@ pub fn open_app_window(url: &str, profile_dir: &Path) {
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     let _ = cmd.spawn();
+    None
+}
+
+fn is_ui_shell_browser_alive(profile_dir: &Path) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let needle = profile_dir
+        .to_string_lossy()
+        .to_lowercase()
+        .replace('\'', "''");
+    let ps_cmd = format!(
+        "$n = '{needle}'; \
+         $p = Get-CimInstance Win32_Process -Filter \"Name = 'msedge.exe' OR Name = 'chrome.exe'\" -ErrorAction SilentlyContinue | \
+         Where-Object {{ $_.CommandLine -and $_.CommandLine.ToLower().Contains($n) }} | \
+         Select-Object -First 1 ProcessId; \
+         if ($p) {{ '1' }}"
+    );
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-Command", &ps_cmd]);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    match cmd.output() {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim() == "1",
+        _ => true,
+    }
 }
 
 fn try_reuse_existing_instance(ui_server_file: &Path, profile_dir: &Path) -> bool {
@@ -674,6 +703,8 @@ fn try_reuse_existing_instance(ui_server_file: &Path, profile_dir: &Path) -> boo
     ) else {
         return false;
     };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let req = format!(
         "GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Auth-Token: {}\r\nConnection: close\r\n\r\n",
         info.token
@@ -685,7 +716,7 @@ fn try_reuse_existing_instance(ui_server_file: &Path, profile_dir: &Path) -> boo
     let _ = stream.read_to_string(&mut resp);
     if resp.starts_with("HTTP/1.1 200") {
         let url = format!("http://127.0.0.1:{}/#{}", info.port, info.token);
-        open_app_window(&url, profile_dir);
+        let _ = open_app_window(&url, profile_dir);
         return true;
     }
     false
@@ -712,21 +743,43 @@ pub fn run_gui_server(vault: VaultManager, bin_dir: PathBuf) -> Result<(), Strin
     }
 
     let url = format!("http://127.0.0.1:{}/#{}", addr.port(), state.token);
-    open_app_window(&url, &ui_shell_dir);
+    let mut browser_child = open_app_window(&url, &ui_shell_dir);
 
-    let startup = Instant::now();
+    let launched_at = Instant::now();
+    let mut last_alive_check = Instant::now();
     while !state.shutdown_flag.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(400));
-        let elapsed_since_hb = state
-            .last_heartbeat
-            .lock()
-            .map(|hb| hb.elapsed())
-            .unwrap_or_default();
 
-        // Give initial window 20s to connect; once connected, close ~4s after last heartbeat drops
-        if startup.elapsed() > Duration::from_secs(20) && elapsed_since_hb > Duration::from_secs(4) {
-            state.shutdown_flag.store(true, Ordering::SeqCst);
-            break;
+        if let Some(ref mut child) = browser_child {
+            match child.try_wait() {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    browser_child = None;
+                    if launched_at.elapsed() >= Duration::from_secs(4)
+                        && !is_ui_shell_browser_alive(&ui_shell_dir)
+                    {
+                        state.shutdown_flag.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                }
+                Err(_) => {
+                    browser_child = None;
+                }
+            }
+        } else if last_alive_check.elapsed() >= Duration::from_secs(5) {
+            last_alive_check = Instant::now();
+            let elapsed_since_hb = state
+                .last_heartbeat
+                .lock()
+                .map(|hb| hb.elapsed())
+                .unwrap_or_default();
+            if launched_at.elapsed() > Duration::from_secs(8)
+                && !is_ui_shell_browser_alive(&ui_shell_dir)
+                && elapsed_since_hb > Duration::from_secs(120)
+            {
+                state.shutdown_flag.store(true, Ordering::SeqCst);
+                break;
+            }
         }
     }
 

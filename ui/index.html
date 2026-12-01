@@ -802,6 +802,7 @@
     let currentFilter = "all";
     let modalConfirmHandler = null;
     let busyAction = false;
+    let fetchErrorNotified = false;
 
     function esc(s) {
       return String(s ?? "")
@@ -817,7 +818,8 @@
       el.className = `toast ${kind}`;
       el.textContent = msg;
       stack.appendChild(el);
-      setTimeout(() => el.remove(), 4200);
+      const ttl = kind === "err" ? 8000 : 4200;
+      setTimeout(() => el.remove(), ttl);
     }
 
     async function api(path, method = "GET", body = null) {
@@ -829,7 +831,12 @@
         opts.headers["Content-Type"] = "application/json";
         opts.body = JSON.stringify(body);
       }
-      const res = await fetch(path, opts);
+      let res;
+      try {
+        res = await fetch(path, opts);
+      } catch (_) {
+        throw new Error("Mất kết nối tới tiến trình nền Codex-Switcher — hãy đóng cửa sổ này và mở lại Codex-Switcher.exe.");
+      }
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       return data;
@@ -880,6 +887,7 @@
       const remTxt = hasVal ? `Còn ${Math.round(rem)}%` : "Chưa đo";
       const usedTxt = hasVal ? `Đã dùng ${Math.round(clamped)}%` : "Bấm ↻ Đo quota";
       const cdTxt = formatLiveCountdown(resetsAt, fallbackCd);
+      const tsAttr = resetsAt && resetsAt > 0 ? String(resetsAt) : "";
       return `
         <div class="quota-item">
           <div class="quota-top">
@@ -891,10 +899,21 @@
           </div>
           <div class="track"><div class="fill ${barClass(used)}" style="width:${hasVal ? clamped : 0}%"></div></div>
           <div class="quota-top">
-            <span class="quota-cd">${cdTxt}</span>
+            <span class="quota-cd" data-countdown-ts="${esc(tsAttr)}" data-countdown-fallback="${esc(fallbackCd || "Chưa rõ")}">${esc(cdTxt)}</span>
           </div>
         </div>
       `;
+    }
+
+    function tickCountdowns() {
+      document.querySelectorAll("[data-countdown-ts]").forEach(el => {
+        const raw = el.getAttribute("data-countdown-ts");
+        const fallback = el.getAttribute("data-countdown-fallback") || "Chưa rõ";
+        const ts = raw ? Number(raw) : 0;
+        if (ts > 0) {
+          el.textContent = formatLiveCountdown(ts, fallback);
+        }
+      });
     }
 
     function renderState() {
@@ -1023,9 +1042,18 @@
     async function fetchState() {
       try {
         currentState = await api("/api/state");
+        fetchErrorNotified = false;
         renderState();
       } catch (e) {
         console.error(e);
+        const dot = document.getElementById("appDot");
+        const appTxt = document.getElementById("appStatusText");
+        if (dot) dot.className = "dot";
+        if (appTxt) appTxt.textContent = "Mất kết nối tiến trình nền — hãy đóng và mở lại Codex-Switcher.exe";
+        if (!fetchErrorNotified) {
+          fetchErrorNotified = true;
+          toast(e.message || "Không thể kết nối tiến trình nền Codex-Switcher.", "err");
+        }
       }
     }
 
@@ -1042,11 +1070,15 @@
         const el = document.getElementById(id);
         if (el) el.disabled = flag;
       });
+      document.querySelectorAll(".acc-card button").forEach(btn => {
+        btn.disabled = flag;
+      });
     }
 
     async function rotateBest(mark5h) {
       if (busyAction) return;
       setBusy(true);
+      toast(mark5h ? "Đang đánh dấu chạm 5h & chuyển sang acc tốt nhất..." : "Đang đóng Codex Desktop và chuyển sang acc tốt nhất...");
       try {
         const res = await api("/api/rotate", "POST", { mark_5h_hit: mark5h });
         toast(`Đã chuyển sang ${res.switched_to || res.label} (${res.reason})`, "ok");
@@ -1067,6 +1099,7 @@
     async function switchAccount(slotId) {
       if (busyAction) return;
       setBusy(true);
+      toast("Đang đóng Codex Desktop và chuyển tài khoản...");
       try {
         const res = await api("/api/switch", "POST", { slot_id: slotId, mark_5h_hit: false });
         toast(`Đã chuyển sang ${res.switched_to || res.label} và mở lại Codex Desktop.`, "ok");
@@ -1315,10 +1348,10 @@
       });
     }
 
-    // Boot + Heartbeat + Live 1s countdowns
+    // Boot + Heartbeat + Live 1s countdowns (in-place, without destroying DOM buttons)
     fetchState();
     setInterval(() => {
-      if (currentState) renderState();
+      if (currentState) tickCountdowns();
     }, 1000);
     setInterval(() => {
       const fastPoll = currentState && currentState.refresh_progress && currentState.refresh_progress.running;
@@ -1330,9 +1363,8 @@
     }, 2000);
     setInterval(fetchState, 15000);
 
-    window.addEventListener("pagehide", () => {
-      const blob = new Blob([JSON.stringify({ token: TOKEN })], { type: "application/json" });
-      navigator.sendBeacon(`/api/shutdown?token=${encodeURIComponent(TOKEN)}`, blob);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) fetchState();
     });
   </script>
 </body>
